@@ -21,6 +21,13 @@ import "fmt"
 // This is overridden in the linker script
 var BuildVersion = "version unknown"
 
+// BuildCommit is the source revision (e.g. git commit id), set via -ldflags at link time.
+var BuildCommit = ""
+
 func BuildString(pluginName string) string {
-	return fmt.Sprintf("CNI %s plugin %s", pluginName, BuildVersion)
+	s := fmt.Sprintf("CNI %s plugin %s", pluginName, BuildVersion)
+	if BuildCommit != "" && BuildCommit != "unknown" {
+		s += fmt.Sprintf(" commit %s", BuildCommit)
+	}
+	return s
 }

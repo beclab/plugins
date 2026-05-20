@@ -53,6 +53,9 @@ type IPAMConfig struct {
 	RequestOptions []RequestOption `json:"request"`
 	// The metric of routes
 	Priority int `json:"priority,omitempty"`
+	// When true, do not set IPConfig.Gateway and strip default routes (0.0.0.0/0, ::/0)
+	// from Result.Routes even if DHCP provides them. Default false (upstream behavior).
+	OmitDefaultGateway bool `json:"omitDefaultGateway,omitempty"`
 }
 
 // DHCPOption represents a DHCP option. It can be a number, or a string defined in manual dhcp-options(5).

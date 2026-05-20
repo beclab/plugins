@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/rpc"
@@ -34,6 +35,7 @@ import (
 
 	"github.com/containernetworking/cni/pkg/skel"
 	current "github.com/containernetworking/cni/pkg/types/100"
+	bv "github.com/containernetworking/plugins/pkg/utils/buildversion"
 )
 
 var errNoMoreTries = errors.New("no more tries")
@@ -106,12 +108,19 @@ func (d *DHCP) Allocate(args *skel.CmdArgs, result *current.Result) error {
 
 	d.setLease(clientID, l)
 
+	gw := l.Gateway()
+	routes := l.Routes()
+	if conf.IPAM != nil && conf.IPAM.OmitDefaultGateway {
+		gw = nil
+		routes = stripDefaultRoutes(routes)
+	}
+
 	result.IPs = []*current.IPConfig{{
 		Address: *ipn,
-		Gateway: l.Gateway(),
+		Gateway: gw,
 	}}
-	result.Routes = l.Routes()
-	if conf.IPAM.Priority != 0 {
+	result.Routes = routes
+	if conf.IPAM != nil && conf.IPAM.Priority != 0 {
 		for _, r := range result.Routes {
 			r.Priority = conf.IPAM.Priority
 		}
@@ -195,6 +204,8 @@ func runDaemon(
 	dhcpClientTimeout time.Duration, resendMax time.Duration, resendTimeout time.Duration,
 	broadcast bool,
 ) error {
+	log.Printf("%s", bv.BuildString("dhcp daemon"))
+
 	// since other goroutines (on separate threads) will change namespaces,
 	// ensure the RPC server does not get scheduled onto those
 	runtime.LockOSThread()

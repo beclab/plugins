@@ -1,0 +1,153 @@
+# Olares CNI plugins repack: build patched dhcp, replace only "dhcp" in official v1.6.2 tgz.
+#
+# Triggers:
+#   - push olares/v1.6.2-omit-gw  -> Actions artifact cni-plugins-olares-v1.6.2-olares1-<run>
+#   - push tag v1.6.2-olares*     -> GitHub Release (same tgz)
+#   - workflow_dispatch
+#
+# Outputs (under dist/, only dhcp differs from upstream):
+#   cni-plugins-linux-amd64-v1.6.2-olares1.tgz
+#   cni-plugins-linux-arm64-v1.6.2-olares1.tgz
+#   cni-plugins-linux-arm-v1.6.2-olares1.tgz   # arm64 binary, -arm- name for Olares Olares.yaml
+#   checksums.sha256
+#
+# Local dry-run: ./scripts/ci-local-repack.sh
+# Release tag:   git tag -a v1.6.2-olares1 && git push origin v1.6.2-olares1
+name: Olares CNI dhcp repack
+
+on:
+  push:
+    branches:
+      - olares/v1.6.2-omit-gw
+    tags:
+      - 'v1.6.2-olares*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CNI_UPSTREAM_VERSION: '1.6.2'
+  CNI_OLARES_VERSION: 'v1.6.2-olares1'
+
+jobs:
+  build-dhcp:
+    name: Build dhcp (${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        goarch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build dhcp
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+          BUILD_VERSION: ${{ env.CNI_OLARES_VERSION }}
+        run: |
+          BUILD_COMMIT="$(git rev-parse --short HEAD)"
+          LDFLAGS="-extldflags -static"
+          LDFLAGS+=" -X github.com/containernetworking/plugins/pkg/utils/buildversion.BuildVersion=${BUILD_VERSION}"
+          LDFLAGS+=" -X github.com/containernetworking/plugins/pkg/utils/buildversion.BuildCommit=${BUILD_COMMIT}"
+          go build -trimpath -ldflags "${LDFLAGS}" -o dhcp-linux-${{ matrix.goarch }} ./plugins/ipam/dhcp
+          file dhcp-linux-${{ matrix.goarch }}
+          if [ "${{ matrix.goarch }}" = "amd64" ]; then
+            ./dhcp-linux-${{ matrix.goarch }} 2>&1 | head -1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dhcp-linux-${{ matrix.goarch }}
+          path: dhcp-linux-${{ matrix.goarch }}
+          retention-days: 14
+
+  repack:
+    name: Repack (${{ matrix.official_arch }})
+    needs: build-dhcp
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - goarch: amd64
+            official_arch: amd64
+          - goarch: arm64
+            official_arch: arm64
+          - goarch: arm64
+            official_arch: arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dhcp-linux-${{ matrix.goarch }}
+          path: bin
+
+      - name: Repack official CNI tgz
+        env:
+          GOARCH: ${{ matrix.goarch }}
+          OFFICIAL_ARCH: ${{ matrix.official_arch }}
+          DHCP_BIN: ${{ github.workspace }}/bin/dhcp-linux-${{ matrix.goarch }}
+          OUT_DIR: ${{ github.workspace }}/dist
+        run: |
+          chmod +x .github/scripts/repack-olares-cni.sh .github/scripts/verify-olares-cni-repack.sh
+          .github/scripts/repack-olares-cni.sh
+          .github/scripts/verify-olares-cni-repack.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cni-plugins-${{ matrix.official_arch }}-${{ env.CNI_OLARES_VERSION }}
+          path: |
+            dist/cni-plugins-linux-${{ matrix.official_arch }}-${{ env.CNI_OLARES_VERSION }}.tgz
+            dist/cni-plugins-linux-${{ matrix.official_arch }}-${{ env.CNI_OLARES_VERSION }}.tgz.sha256
+          retention-days: 30
+
+  bundle-artifacts:
+    name: Bundle all architectures
+    needs: repack
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: cni-plugins-*
+          merge-multiple: true
+
+      - name: Write combined checksums
+        run: |
+          cd dist
+          sha256sum cni-plugins-linux-*-${{ env.CNI_OLARES_VERSION }}.tgz > checksums.sha256
+          cat checksums.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cni-plugins-olares-${{ env.CNI_OLARES_VERSION }}-${{ github.run_number }}
+          path: dist/
+          retention-days: 90
+
+  github-release:
+    name: GitHub Release (tags only)
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: bundle-artifacts
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cni-plugins-olares-${{ env.CNI_OLARES_VERSION }}-${{ github.run_number }}
+          path: dist
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*
+          generate_release_notes: true
