@@ -27,6 +27,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -36,6 +37,7 @@ import (
 	"github.com/containernetworking/cni/pkg/skel"
 	current "github.com/containernetworking/cni/pkg/types/100"
 	bv "github.com/containernetworking/plugins/pkg/utils/buildversion"
+	"github.com/vishvananda/netlink"
 )
 
 var errNoMoreTries = errors.New("no more tries")
@@ -43,6 +45,7 @@ var errNoMoreTries = errors.New("no more tries")
 type DHCP struct {
 	mux                 sync.Mutex
 	leases              map[string]*DHCPLease
+	observedIPs         map[string]net.IP
 	hostNetnsPrefix     string
 	clientTimeout       time.Duration
 	clientResendMax     time.Duration
@@ -53,6 +56,7 @@ type DHCP struct {
 func newDHCP(clientTimeout, clientResendMax time.Duration, resendTimeout time.Duration) *DHCP {
 	return &DHCP{
 		leases:              make(map[string]*DHCPLease),
+		observedIPs:         make(map[string]net.IP),
 		clientTimeout:       clientTimeout,
 		clientResendMax:     clientResendMax,
 		clientResendTimeout: resendTimeout,
@@ -92,9 +96,20 @@ func (d *DHCP) Allocate(args *skel.CmdArgs, result *current.Result) error {
 		l.Check()
 	} else {
 		hostNetns := d.hostNetnsPrefix + args.Netns
-		l, err = AcquireLease(clientID, hostNetns, args.IfName,
+		instanceKey := stableInstanceKey(args.Args, "")
+		l, err = AcquireLeaseWithObserver(clientID, hostNetns, args.IfName,
 			opts,
-			d.clientTimeout, d.clientResendMax, d.clientResendTimeout, d.broadcast)
+			d.clientTimeout, d.clientResendMax, d.clientResendTimeout, d.broadcast,
+			func(ackIP net.IP, link netlink.Link) {
+				mac := ""
+				if link != nil && link.Attrs() != nil {
+					mac = link.Attrs().HardwareAddr.String()
+				}
+				if instanceKey == "unknown" {
+					instanceKey = stableInstanceKey(args.Args, mac)
+				}
+				d.recordDHCPACK(mac, instanceKey, clientID, ackIP)
+			})
 		if err != nil {
 			return err
 		}
@@ -127,6 +142,51 @@ func (d *DHCP) Allocate(args *skel.CmdArgs, result *current.Result) error {
 	}
 
 	return nil
+}
+
+func stableInstanceKey(cniArgs, mac string) string {
+	for _, pair := range strings.Split(cniArgs, ";") {
+		parts := strings.SplitN(pair, "=", 2)
+		if len(parts) == 2 && parts[0] == "OLARES_INSTANCE_KEY" && parts[1] != "" {
+			return parts[1]
+		}
+	}
+	if mac != "" {
+		return "mac/" + mac
+	}
+	return "unknown"
+}
+
+func (d *DHCP) recordDHCPACK(mac, instanceKey, clientID string, ip net.IP) {
+	d.mux.Lock()
+	if d.observedIPs == nil {
+		d.observedIPs = make(map[string]net.IP)
+	}
+	var previous net.IP
+	if value := d.observedIPs[mac]; value != nil {
+		previous = append(net.IP(nil), value...)
+	}
+	d.observedIPs[mac] = append(net.IP(nil), ip...)
+	d.mux.Unlock()
+
+	event := map[string]interface{}{
+		"event":                "dhcp_ack",
+		"mac":                  mac,
+		"instance_key":         instanceKey,
+		"client_id":            clientID,
+		"yiaddr":               ip.String(),
+		"ip_changed":           previous != nil && !previous.Equal(ip),
+		"previous_ip_observed": previous != nil,
+	}
+	if previous != nil {
+		event["previous_yiaddr"] = previous.String()
+	}
+	raw, err := json.Marshal(event)
+	if err != nil {
+		log.Printf("dhcp_ack_log_error mac=%s client_id=%s err=%v", mac, clientID, err)
+		return
+	}
+	log.Printf("%s", raw)
 }
 
 // Release stops maintenance of the lease acquired in Allocate()
