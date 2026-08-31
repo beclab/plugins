@@ -78,7 +78,7 @@ type DHCPLease struct {
 	wg            sync.WaitGroup
 	cancelFunc    context.CancelFunc
 	ctx           context.Context
-	onACK         func(net.IP, netlink.Link)
+	onACK         func(net.IP, net.IP, netlink.Link)
 	// list of requesting and providing options and if they are necessary / their value
 	opts []dhcp4.Option
 }
@@ -169,7 +169,7 @@ func AcquireLeaseWithObserver(
 	clientID, netns, ifName string,
 	opts []dhcp4.Option,
 	timeout, resendMax time.Duration, resendTimeout time.Duration, broadcast bool,
-	onACK func(net.IP, netlink.Link),
+	onACK func(net.IP, net.IP, netlink.Link),
 ) (*DHCPLease, error) {
 	errCh := make(chan error, 1)
 
@@ -298,7 +298,7 @@ func (l *DHCPLease) commit(lease *nclient4.Lease) {
 	l.renewalTime = now.Add(renewalTime)
 	l.rebindingTime = now.Add(rebindingTime)
 	if l.onACK != nil {
-		l.onACK(ack.YourIPAddr, l.link)
+		l.onACK(ack.YourIPAddr, ack.ServerIdentifier(), l.link)
 	}
 }
 

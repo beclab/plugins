@@ -100,7 +100,7 @@ func (d *DHCP) Allocate(args *skel.CmdArgs, result *current.Result) error {
 		l, err = AcquireLeaseWithObserver(clientID, hostNetns, args.IfName,
 			opts,
 			d.clientTimeout, d.clientResendMax, d.clientResendTimeout, d.broadcast,
-			func(ackIP net.IP, link netlink.Link) {
+			func(ackIP, serverIP net.IP, link netlink.Link) {
 				mac := ""
 				if link != nil && link.Attrs() != nil {
 					mac = link.Attrs().HardwareAddr.String()
@@ -108,7 +108,7 @@ func (d *DHCP) Allocate(args *skel.CmdArgs, result *current.Result) error {
 				if instanceKey == "unknown" {
 					instanceKey = stableInstanceKey(args.Args, mac)
 				}
-				d.recordDHCPACK(mac, instanceKey, clientID, ackIP)
+				d.recordDHCPACK(mac, instanceKey, clientID, ackIP, serverIP)
 			})
 		if err != nil {
 			return err
@@ -157,7 +157,7 @@ func stableInstanceKey(cniArgs, mac string) string {
 	return "unknown"
 }
 
-func (d *DHCP) recordDHCPACK(mac, instanceKey, clientID string, ip net.IP) {
+func (d *DHCP) recordDHCPACK(mac, instanceKey, clientID string, ip, serverIP net.IP) {
 	d.mux.Lock()
 	if d.observedIPs == nil {
 		d.observedIPs = make(map[string]net.IP)
@@ -175,6 +175,7 @@ func (d *DHCP) recordDHCPACK(mac, instanceKey, clientID string, ip net.IP) {
 		"instance_key":         instanceKey,
 		"client_id":            clientID,
 		"yiaddr":               ip.String(),
+		"server_identifier":    serverIP.String(),
 		"ip_changed":           previous != nil && !previous.Equal(ip),
 		"previous_ip_observed": previous != nil,
 	}

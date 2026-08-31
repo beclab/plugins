@@ -23,11 +23,12 @@ func TestRecordDHCPACKTracksPreviousIPByMAC(t *testing.T) {
 	first := net.IPv4(192, 168, 1, 20)
 	second := net.IPv4(192, 168, 1, 21)
 
-	d.recordDHCPACK(mac, "app-space/jellyfin", "container/net/eth0", first)
+	serverIP := net.IPv4(192, 168, 1, 1)
+	d.recordDHCPACK(mac, "app-space/jellyfin", "container/net/eth0", first, serverIP)
 	if got := d.observedIPs[mac]; !got.Equal(first) {
 		t.Fatalf("first observed IP = %v, want %v", got, first)
 	}
-	d.recordDHCPACK(mac, "app-space/jellyfin", "container-recreated/net/eth0", second)
+	d.recordDHCPACK(mac, "app-space/jellyfin", "container-recreated/net/eth0", second, serverIP)
 	if got := d.observedIPs[mac]; !got.Equal(second) {
 		t.Fatalf("second observed IP = %v, want %v", got, second)
 	}
