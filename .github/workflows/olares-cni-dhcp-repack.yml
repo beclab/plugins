@@ -1,18 +1,18 @@
 # Olares CNI plugins repack: build patched dhcp, replace only "dhcp" in official v1.6.2 tgz.
 #
 # Triggers:
-#   - push olares/v1.6.2-omit-gw  -> Actions artifact cni-plugins-olares-v1.6.2-olares1-<run>
+#   - push olares/v1.6.2-omit-gw  -> Actions artifact cni-plugins-olares-v1.6.2-olares2-<run>
 #   - push tag v1.6.2-olares*     -> GitHub Release (same tgz)
 #   - workflow_dispatch
 #
 # Outputs (under dist/, only dhcp differs from upstream):
-#   cni-plugins-linux-amd64-v1.6.2-olares1.tgz
-#   cni-plugins-linux-arm64-v1.6.2-olares1.tgz
-#   cni-plugins-linux-arm-v1.6.2-olares1.tgz   # arm64 binary, -arm- name for Olares Olares.yaml
+#   cni-plugins-linux-amd64-v1.6.2-olares2.tgz
+#   cni-plugins-linux-arm64-v1.6.2-olares2.tgz
+#   cni-plugins-linux-arm-v1.6.2-olares2.tgz   # arm64 binary, -arm- name for Olares Olares.yaml
 #   checksums.sha256
 #
 # Local dry-run: ./scripts/ci-local-repack.sh
-# Release tag:   git tag -a v1.6.2-olares1 && git push origin v1.6.2-olares1
+# Release tag:   git tag -a v1.6.2-olares2 && git push origin v1.6.2-olares2
 name: Olares CNI dhcp repack
 
 on:
@@ -28,7 +28,7 @@ permissions:
 
 env:
   CNI_UPSTREAM_VERSION: '1.6.2'
-  CNI_OLARES_VERSION: 'v1.6.2-olares1'
+  CNI_OLARES_VERSION: 'v1.6.2-olares2'
 
 jobs:
   build-dhcp:
