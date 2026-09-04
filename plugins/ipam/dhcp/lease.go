@@ -20,7 +20,6 @@ import (
 	"log"
 	"math/rand"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -62,23 +61,31 @@ const (
 // needs to be done carefully as dhcp4client ops are blocking.
 
 type DHCPLease struct {
-	clientID      string
-	latestLease   *nclient4.Lease
-	link          netlink.Link
-	renewalTime   time.Time
-	rebindingTime time.Time
-	expireTime    time.Time
-	timeout       time.Duration
-	resendMax     time.Duration
-	resendTimeout time.Duration
-	broadcast     bool
-	stopping      uint32
-	stop          chan struct{}
-	check         chan struct{}
-	wg            sync.WaitGroup
-	cancelFunc    context.CancelFunc
-	ctx           context.Context
-	onACK         func(net.IP, net.IP, netlink.Link)
+	// clientID is the d.leases key (see leaseIdentity.key); it is never sent
+	// on the wire, clientIDOption is.
+	clientID       string
+	clientIDOption []byte
+	stableMAC      bool
+	containerID    string
+	netns          string
+	sendRelease    bool
+	onExpire       func(*DHCPLease)
+	latestLease    *nclient4.Lease
+	link           netlink.Link
+	renewalTime    time.Time
+	rebindingTime  time.Time
+	expireTime     time.Time
+	timeout        time.Duration
+	resendMax      time.Duration
+	resendTimeout  time.Duration
+	broadcast      bool
+	stopping       uint32
+	stop           chan struct{}
+	check          chan struct{}
+	wg             sync.WaitGroup
+	cancelFunc     context.CancelFunc
+	ctx            context.Context
+	onACK          func(net.IP, net.IP, netlink.Link)
 	// list of requesting and providing options and if they are necessary / their value
 	opts []dhcp4.Option
 }
@@ -94,14 +101,7 @@ func prepareOptions(cniArgs string, provideOptions []ProvideOption, requestOptio
 	var opts []dhcp4.Option
 
 	var err error
-	// parse CNI args
-	cniArgsParsed := map[string]string{}
-	for _, argPair := range strings.Split(cniArgs, ";") {
-		args := strings.SplitN(argPair, "=", 2)
-		if len(args) > 1 {
-			cniArgsParsed[args[0]] = args[1]
-		}
-	}
+	cniArgsParsed := parseCNIArgs(cniArgs)
 
 	// parse providing options map
 	var optParsed dhcp4.OptionCode
@@ -152,45 +152,52 @@ func prepareOptions(cniArgs string, provideOptions []ProvideOption, requestOptio
 	return opts, err
 }
 
-// AcquireLease gets an DHCP lease and then maintains it in the background
-// by periodically renewing it. The acquired lease can be released by
-// calling DHCPLease.Stop()
-func AcquireLease(
-	clientID, netns, ifName string,
-	opts []dhcp4.Option,
-	timeout, resendMax time.Duration, resendTimeout time.Duration, broadcast bool,
-) (*DHCPLease, error) {
-	return AcquireLeaseWithObserver(clientID, netns, ifName, opts, timeout, resendMax, resendTimeout, broadcast, nil)
+// leaseSpec describes one lease to acquire.
+type leaseSpec struct {
+	identity    leaseIdentity
+	containerID string
+	netns       string
+	ifName      string
+	opts        []dhcp4.Option
+	sendRelease bool
+	onACK       func(net.IP, net.IP, netlink.Link)
+	// onExpire is called from maintain() when the lease expires and the
+	// goroutine exits, so the daemon can drop its map entry (compare-on-owner).
+	onExpire func(*DHCPLease)
 }
 
-// AcquireLeaseWithObserver acquires a lease and invokes onACK for each
-// successful DHCPACK, including renewals.
-func AcquireLeaseWithObserver(
-	clientID, netns, ifName string,
-	opts []dhcp4.Option,
+func acquireLeaseSpec(
+	spec leaseSpec,
 	timeout, resendMax time.Duration, resendTimeout time.Duration, broadcast bool,
-	onACK func(net.IP, net.IP, netlink.Link),
 ) (*DHCPLease, error) {
 	errCh := make(chan error, 1)
+	netns, ifName := spec.netns, spec.ifName
 
 	ctx := context.Background()
 	ctx, cancel := context.WithCancel(ctx)
 
 	l := &DHCPLease{
-		clientID:      clientID,
-		stop:          make(chan struct{}),
-		check:         make(chan struct{}),
-		timeout:       timeout,
-		resendMax:     resendMax,
-		resendTimeout: resendTimeout,
-		broadcast:     broadcast,
-		opts:          opts,
-		onACK:         onACK,
-		cancelFunc:    cancel,
-		ctx:           ctx,
+		clientID:       spec.identity.key,
+		clientIDOption: spec.identity.option,
+		stableMAC:      spec.identity.stableMAC,
+		containerID:    spec.containerID,
+		netns:          netns,
+		sendRelease:    spec.sendRelease,
+		onExpire:       spec.onExpire,
+		stop:           make(chan struct{}),
+		check:          make(chan struct{}),
+		timeout:        timeout,
+		resendMax:      resendMax,
+		resendTimeout:  resendTimeout,
+		broadcast:      broadcast,
+		opts:           spec.opts,
+		onACK:          spec.onACK,
+		cancelFunc:     cancel,
+		ctx:            ctx,
 	}
 
-	log.Printf("%v: acquiring lease", clientID)
+	log.Printf("%v: acquiring lease (client-id %s, container %q, sendRelease=%v)",
+		l.clientID, spec.identity.label(), spec.containerID, spec.sendRelease)
 
 	l.wg.Add(1)
 	go func() {
@@ -224,8 +231,10 @@ func AcquireLeaseWithObserver(
 	return l, nil
 }
 
-// Stop terminates the background task that maintains the lease
-// and issues a DHCP Release
+// Stop terminates the background task that maintains the lease and, when
+// the lease was created with sendRelease, issues a DHCP Release. Stop must
+// always be called for a lease that leaves the daemon's map: skipping it
+// leaks the maintain goroutine and its netns-pinned OS thread.
 func (l *DHCPLease) Stop() {
 	if atomic.CompareAndSwapUint32(&l.stopping, 0, 1) {
 		close(l.stop)
@@ -234,16 +243,32 @@ func (l *DHCPLease) Stop() {
 	l.wg.Wait()
 }
 
+// Check nudges maintain() to log the lease state. It must not block: the
+// goroutine may already have exited (expired lease) and the channel is
+// unbuffered.
 func (l *DHCPLease) Check() {
-	l.check <- struct{}{}
+	select {
+	case l.check <- struct{}{}:
+	default:
+	}
 }
 
-func withClientID(clientID string) dhcp4.Modifier {
+func withClientIDOption(opt []byte) dhcp4.Modifier {
 	return func(d *dhcp4.DHCPv4) {
-		optClientID := []byte{0}
-		optClientID = append(optClientID, []byte(clientID)...)
-		d.Options.Update(dhcp4.OptClientIdentifier(optClientID))
+		d.Options.Update(dhcp4.OptClientIdentifier(opt))
 	}
+}
+
+// identityModifiers returns the modifiers that stamp the client identity and
+// the configured options on a request. Upstream applies the client identifier
+// first so a NAD "provide" entry may override it; a stable-MAC identity must be
+// applied last so the identity used for DISCOVER/REQUEST/RENEW can never
+// diverge from the one used for RELEASE (RFC 2131 section 4.2).
+func (l *DHCPLease) identityModifiers() []dhcp4.Modifier {
+	if l.stableMAC {
+		return []dhcp4.Modifier{withAllOptions(l), withClientIDOption(l.clientIDOption)}
+	}
+	return []dhcp4.Modifier{withClientIDOption(l.clientIDOption), withAllOptions(l)}
 }
 
 func withAllOptions(l *DHCPLease) dhcp4.Modifier {
@@ -271,11 +296,7 @@ func (l *DHCPLease) acquire() error {
 	timeoutCtx, cancel := context.WithTimeoutCause(l.ctx, l.resendTimeout, errNoMoreTries)
 	defer cancel()
 	pkt, err := backoffRetry(timeoutCtx, l.resendMax, func() (*nclient4.Lease, error) {
-		return c.Request(
-			timeoutCtx,
-			withClientID(l.clientID),
-			withAllOptions(l),
-		)
+		return c.Request(timeoutCtx, l.identityModifiers()...)
 	})
 	if err != nil {
 		return err
@@ -337,6 +358,9 @@ func (l *DHCPLease) maintain() {
 				if time.Now().After(l.expireTime) {
 					log.Printf("%v: lease expired, bringing interface DOWN", l.clientID)
 					l.downIface()
+					if l.onExpire != nil {
+						l.onExpire(l)
+					}
 					return
 				}
 			} else {
@@ -352,8 +376,12 @@ func (l *DHCPLease) maintain() {
 			log.Printf("%v: Checking lease", l.clientID)
 
 		case <-l.stop:
-			if err := l.release(); err != nil {
-				log.Printf("%v: failed to release DHCP lease: %v", l.clientID, err)
+			if l.sendRelease {
+				if err := l.release(); err != nil {
+					log.Printf("%v: failed to release DHCP lease: %v", l.clientID, err)
+				}
+			} else {
+				log.Printf("%v: stopping without DHCPRELEASE (sendRelease=false)", l.clientID)
 			}
 			return
 		}
@@ -376,12 +404,7 @@ func (l *DHCPLease) renew() error {
 	timeoutCtx, cancel := context.WithTimeoutCause(l.ctx, l.resendTimeout, errNoMoreTries)
 	defer cancel()
 	lease, err := backoffRetry(timeoutCtx, l.resendMax, func() (*nclient4.Lease, error) {
-		return c.Renew(
-			timeoutCtx,
-			l.latestLease,
-			withClientID(l.clientID),
-			withAllOptions(l),
-		)
+		return c.Renew(timeoutCtx, l.latestLease, l.identityModifiers()...)
 	})
 	if err != nil {
 		return err
@@ -400,8 +423,8 @@ func (l *DHCPLease) release() error {
 	}
 	defer c.Close()
 
-	if err = c.Release(l.latestLease, withClientID(l.clientID)); err != nil {
-		return fmt.Errorf("failed to send DHCPRELEASE")
+	if err = c.Release(l.latestLease, withClientIDOption(l.clientIDOption)); err != nil {
+		return fmt.Errorf("failed to send DHCPRELEASE: %w", err)
 	}
 
 	return nil

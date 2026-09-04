@@ -15,7 +15,7 @@
 // omit_default_gateway.go supports the optional ipam field "omitDefaultGateway".
 // When enabled, DHCP may still return a default gateway in the ACK, but the plugin
 // does not publish it in the CNI result (no IPConfig.Gateway and no 0.0.0.0/0 or ::/0 routes).
-// See README-omitDefaultGateway.md in this directory for NAD examples.
+// See README-olares.md in this directory for NAD examples.
 
 package main
 

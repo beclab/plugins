@@ -38,6 +38,14 @@ const defaultSocketPath = "/run/cni/dhcp.sock"
 type NetConf struct {
 	types.NetConf
 	IPAM *IPAMConfig `json:"ipam"`
+	// Args carries the CNI "args" object. Multus copies a selection's
+	// "cni-args" map under args.cni; the platform uses it for OLARES_MAC.
+	Args *NetConfArgs `json:"args,omitempty"`
+}
+
+// NetConfArgs is the "args" object of a network configuration.
+type NetConfArgs struct {
+	CNI map[string]string `json:"cni,omitempty"`
 }
 
 type IPAMConfig struct {
@@ -56,6 +64,17 @@ type IPAMConfig struct {
 	// When true, do not set IPConfig.Gateway and strip default routes (0.0.0.0/0, ::/0)
 	// from Result.Routes even if DHCP provides them. Default false (upstream behavior).
 	OmitDefaultGateway bool `json:"omitDefaultGateway,omitempty"`
+	// SendRelease controls whether a DHCPRELEASE is sent when the lease is
+	// stopped on CNI DEL. nil keeps the upstream default (send); an explicit
+	// false keeps the server-side binding alive for the lease time so a
+	// recreated Pod with the same client identity gets the same address back.
+	// A pointer is required to tell "unset" from an explicit false.
+	SendRelease *bool `json:"sendRelease,omitempty"`
+}
+
+// sendRelease returns the effective RELEASE policy (nil => upstream default).
+func (c *IPAMConfig) sendRelease() bool {
+	return c == nil || c.SendRelease == nil || *c.SendRelease
 }
 
 // DHCPOption represents a DHCP option. It can be a number, or a string defined in manual dhcp-options(5).

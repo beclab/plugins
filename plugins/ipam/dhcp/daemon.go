@@ -27,7 +27,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -43,8 +42,19 @@ import (
 var errNoMoreTries = errors.New("no more tries")
 
 type DHCP struct {
-	mux                 sync.Mutex
-	leases              map[string]*DHCPLease
+	mux    sync.Mutex
+	leases map[string]*DHCPLease
+	// byContainer maps a container ID to its d.leases key so CNI DEL can find
+	// the lease without re-deriving the identity (DEL may carry neither the
+	// netns nor the MAC).
+	byContainer map[string]string
+	// inflight serialises ADD/DEL per lease key so a replacement is
+	// acquire -> register -> stop-old with no interleaving.
+	inflightMu sync.Mutex
+	inflight   map[string]*keyedLock
+	// acquire is the lease factory; tests inject a fake.
+	acquire func(spec leaseSpec) (*DHCPLease, error)
+
 	observedIPs         map[string]net.IP
 	hostNetnsPrefix     string
 	clientTimeout       time.Duration
@@ -54,12 +64,47 @@ type DHCP struct {
 }
 
 func newDHCP(clientTimeout, clientResendMax time.Duration, resendTimeout time.Duration) *DHCP {
-	return &DHCP{
+	d := &DHCP{
 		leases:              make(map[string]*DHCPLease),
+		byContainer:         make(map[string]string),
+		inflight:            make(map[string]*keyedLock),
 		observedIPs:         make(map[string]net.IP),
 		clientTimeout:       clientTimeout,
 		clientResendMax:     clientResendMax,
 		clientResendTimeout: resendTimeout,
+	}
+	d.acquire = func(spec leaseSpec) (*DHCPLease, error) {
+		return acquireLeaseSpec(spec, d.clientTimeout, d.clientResendMax, d.clientResendTimeout, d.broadcast)
+	}
+	return d
+}
+
+type keyedLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// lockKey takes the per-key in-flight lock and returns its release func.
+// Entries are reference counted so legacy per-generation keys do not accumulate.
+func (d *DHCP) lockKey(key string) func() {
+	d.inflightMu.Lock()
+	e := d.inflight[key]
+	if e == nil {
+		e = &keyedLock{}
+		d.inflight[key] = e
+	}
+	e.refs++
+	d.inflightMu.Unlock()
+
+	e.mu.Lock()
+	return func() {
+		e.mu.Unlock()
+		d.inflightMu.Lock()
+		e.refs--
+		if e.refs == 0 {
+			delete(d.inflight, key)
+		}
+		d.inflightMu.Unlock()
 	}
 }
 
@@ -76,10 +121,20 @@ func generateClientID(containerID string, netName string, ifName string) string 
 
 // Allocate acquires an IP from a DHCP server for a specified container.
 // The acquired lease will be maintained until Release() is called.
+//
+// Ownership rules: with a stable-MAC identity the lease
+// key is shared across Pod generations of one instance, so
+//   - the same container re-entering reuses its lease;
+//   - a new generation first acquires its own lease, then replaces the map
+//     entry, then stops the previous generation (never stop-then-acquire);
+//   - a failed acquisition leaves the previous generation untouched.
 func (d *DHCP) Allocate(args *skel.CmdArgs, result *current.Result) error {
 	conf := NetConf{}
 	if err := json.Unmarshal(args.StdinData, &conf); err != nil {
 		return fmt.Errorf("error parsing netconf: %v", err)
+	}
+	if conf.IPAM == nil {
+		return fmt.Errorf("netconf has no ipam section")
 	}
 
 	opts, err := prepareOptions(args.Args, conf.IPAM.ProvideOptions, conf.IPAM.RequestOptions)
@@ -87,41 +142,61 @@ func (d *DHCP) Allocate(args *skel.CmdArgs, result *current.Result) error {
 		return err
 	}
 
-	clientID := generateClientID(args.ContainerID, conf.Name, args.IfName)
+	id := resolveIdentity(&conf, args.Args, args.ContainerID, conf.Name, args.IfName)
+	unlock := d.lockKey(id.key)
+	defer unlock()
 
-	// If we already have an active lease for this clientID, do not create
-	// another one
-	l := d.getLease(clientID)
-	if l != nil {
-		l.Check()
-	} else {
-		hostNetns := d.hostNetnsPrefix + args.Netns
-		instanceKey := stableInstanceKey(args.Args, "")
-		l, err = AcquireLeaseWithObserver(clientID, hostNetns, args.IfName,
-			opts,
-			d.clientTimeout, d.clientResendMax, d.clientResendTimeout, d.broadcast,
-			func(ackIP, serverIP net.IP, link netlink.Link) {
-				mac := ""
-				if link != nil && link.Attrs() != nil {
-					mac = link.Attrs().HardwareAddr.String()
-				}
-				if instanceKey == "unknown" {
-					instanceKey = stableInstanceKey(args.Args, mac)
-				}
-				d.recordDHCPACK(mac, instanceKey, clientID, ackIP, serverIP)
-			})
-		if err != nil {
-			return err
-		}
+	if existing := d.getLease(id.key); existing != nil && existing.containerID == args.ContainerID {
+		existing.Check()
+		return d.fillResult(existing, &conf, result)
 	}
 
-	ipn, err := l.IPNet()
+	hostNetns := d.hostNetnsPrefix + args.Netns
+	instanceKey := stableInstanceKey(args.Args, "")
+	key := id.key
+	spec := leaseSpec{
+		identity:    id,
+		containerID: args.ContainerID,
+		netns:       hostNetns,
+		ifName:      args.IfName,
+		opts:        opts,
+		sendRelease: conf.IPAM.sendRelease(),
+		onExpire:    d.expireLease,
+		onACK: func(ackIP, serverIP net.IP, link netlink.Link) {
+			mac := ""
+			if link != nil && link.Attrs() != nil {
+				mac = link.Attrs().HardwareAddr.String()
+			}
+			if instanceKey == "unknown" {
+				instanceKey = stableInstanceKey(args.Args, mac)
+			}
+			d.recordDHCPACK(mac, instanceKey, key, ackIP, serverIP)
+		},
+	}
+
+	l, err := d.acquire(spec)
 	if err != nil {
+		// The previous generation, if any, keeps its lease.
+		return err
+	}
+	if err := d.fillResult(l, &conf, result); err != nil {
 		l.Stop()
 		return err
 	}
 
-	d.setLease(clientID, l)
+	// Register first, stop the old generation second.
+	if old := d.replaceLease(id.key, l); old != nil {
+		log.Printf("%v: replacing lease of container %q with container %q", id.key, old.containerID, l.containerID)
+		old.Stop()
+	}
+	return nil
+}
+
+func (d *DHCP) fillResult(l *DHCPLease, conf *NetConf, result *current.Result) error {
+	ipn, err := l.IPNet()
+	if err != nil {
+		return err
+	}
 
 	gw := l.Gateway()
 	routes := l.Routes()
@@ -140,16 +215,12 @@ func (d *DHCP) Allocate(args *skel.CmdArgs, result *current.Result) error {
 			r.Priority = conf.IPAM.Priority
 		}
 	}
-
 	return nil
 }
 
 func stableInstanceKey(cniArgs, mac string) string {
-	for _, pair := range strings.Split(cniArgs, ";") {
-		parts := strings.SplitN(pair, "=", 2)
-		if len(parts) == 2 && parts[0] == "OLARES_INSTANCE_KEY" && parts[1] != "" {
-			return parts[1]
-		}
+	if key := parseCNIArgs(cniArgs)["OLARES_INSTANCE_KEY"]; key != "" {
+		return key
 	}
 	if mac != "" {
 		return "mac/" + mac
@@ -190,20 +261,37 @@ func (d *DHCP) recordDHCPACK(mac, instanceKey, clientID string, ip, serverIP net
 	log.Printf("%s", raw)
 }
 
-// Release stops maintenance of the lease acquired in Allocate()
-// and sends a release msg to the DHCP server.
+// Release stops maintenance of the lease acquired in Allocate(). Whether a
+// DHCPRELEASE is sent is decided by the lease's sendRelease flag captured on
+// ADD. The lease is found through the container index, so DEL works without
+// a netns and without the MAC being present in CNI_ARGS; a DEL for a container
+// that no longer owns the key (a late DEL after the next generation took
+// over) is ignored.
 func (d *DHCP) Release(args *skel.CmdArgs, _ *struct{}) error {
-	conf := NetConf{}
-	if err := json.Unmarshal(args.StdinData, &conf); err != nil {
-		return fmt.Errorf("error parsing netconf: %v", err)
+	// The index answers without the netconf, so a lease this daemon owns is
+	// released even when the netconf no longer parses. Only the fallback needs
+	// it, to derive the identity of a lease that is not indexed.
+	key, ok := d.keyForContainer(args.ContainerID)
+	if !ok {
+		conf := NetConf{}
+		if err := json.Unmarshal(args.StdinData, &conf); err != nil {
+			return fmt.Errorf("error parsing netconf: %v", err)
+		}
+		key = resolveIdentity(&conf, args.Args, args.ContainerID, conf.Name, args.IfName).key
 	}
+	unlock := d.lockKey(key)
+	defer unlock()
 
-	clientID := generateClientID(args.ContainerID, conf.Name, args.IfName)
-	if l := d.getLease(clientID); l != nil {
-		l.Stop()
-		d.clearLease(clientID)
+	l := d.getLease(key)
+	if l == nil {
+		return nil
 	}
-
+	if l.containerID != args.ContainerID {
+		log.Printf("%v: ignoring DEL from container %q, lease is owned by %q", key, args.ContainerID, l.containerID)
+		return nil
+	}
+	d.clearLeaseIf(key, l)
+	l.Stop()
 	return nil
 }
 
@@ -211,7 +299,6 @@ func (d *DHCP) getLease(clientID string) *DHCPLease {
 	d.mux.Lock()
 	defer d.mux.Unlock()
 
-	// TODO(eyakubovich): hash it to avoid collisions
 	l, ok := d.leases[clientID]
 	if !ok {
 		return nil
@@ -219,21 +306,51 @@ func (d *DHCP) getLease(clientID string) *DHCPLease {
 	return l
 }
 
-func (d *DHCP) setLease(clientID string, l *DHCPLease) {
+func (d *DHCP) keyForContainer(containerID string) (string, bool) {
 	d.mux.Lock()
 	defer d.mux.Unlock()
-
-	// TODO(eyakubovich): hash it to avoid collisions
-	d.leases[clientID] = l
+	key, ok := d.byContainer[containerID]
+	return key, ok
 }
 
-// func (d *DHCP) clearLease(contID, netName, ifName string) {
-func (d *DHCP) clearLease(clientID string) {
+// replaceLease registers l under key and returns the entry it displaced, if any.
+func (d *DHCP) replaceLease(key string, l *DHCPLease) *DHCPLease {
 	d.mux.Lock()
 	defer d.mux.Unlock()
 
-	// TODO(eyakubovich): hash it to avoid collisions
-	delete(d.leases, clientID)
+	old := d.leases[key]
+	d.leases[key] = l
+	if old != nil && old.containerID != l.containerID && d.byContainer[old.containerID] == key {
+		delete(d.byContainer, old.containerID)
+	}
+	if l.containerID != "" {
+		d.byContainer[l.containerID] = key
+	}
+	return old
+}
+
+// clearLeaseIf removes key only if it still points at l (compare-on-owner).
+func (d *DHCP) clearLeaseIf(key string, l *DHCPLease) bool {
+	d.mux.Lock()
+	defer d.mux.Unlock()
+
+	cur, ok := d.leases[key]
+	if !ok || cur != l {
+		return false
+	}
+	delete(d.leases, key)
+	if l.containerID != "" && d.byContainer[l.containerID] == key {
+		delete(d.byContainer, l.containerID)
+	}
+	return true
+}
+
+// expireLease is the maintain() exit hook: an expired lease drops its own
+// entry, never an entry a newer generation has since taken over.
+func (d *DHCP) expireLease(l *DHCPLease) {
+	if d.clearLeaseIf(l.clientID, l) {
+		log.Printf("%v: expired lease of container %q removed", l.clientID, l.containerID)
+	}
 }
 
 func getListener(socketPath string) (net.Listener, error) {
